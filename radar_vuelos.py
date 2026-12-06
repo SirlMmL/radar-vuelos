@@ -1,11 +1,12 @@
 import json
 import os
+import time
 from datetime import datetime
 from urllib.parse import quote
 import requests
 
 # ==========================================
-# 1. TUS CLAVES (Pega aquí las mismas de antes)
+# 1. TUS CLAVES (Leídas de GitHub Secrets)
 # ==========================================
 TRAVELPAYOUTS_TOKEN = os.environ["TRAVELPAYOUTS_TOKEN"]
 TELEGRAM_TOKEN = os.environ["TELEGRAM_TOKEN"]
@@ -14,9 +15,10 @@ TELEGRAM_CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
 # ==========================================
 # 2. TUS REGLAS DE BÚSQUEDA
 # ==========================================
-ORIGEN = "MAD"          # MAD, BCN, VLC, AGP, SVQ, BIO...
+ORIGENES = ["MAD", "BCN", "VLC", "AGP", "ALC"]  # Madrid, Barcelona, Valencia, Málaga, Alicante
 PRESUPUESTO_MAX = 120   # Precio máximo en euros (ida y vuelta)
 MAX_ESCALAS = 0         # 0 = solo directos, 1 = hasta 1 escala
+MAX_ALERTAS_POR_ORIGEN = 3  # Máximo de chollos nuevos por aeropuerto en cada ejecución
 
 DIAS_MIN = 3
 DIAS_MAX = 4
@@ -80,94 +82,102 @@ def enviar_telegram(mensaje):
 
 def buscar_vuelos():
     url = "https://api.travelpayouts.com/aviasales/v3/prices_for_dates"
-    params = {
-        "origin": ORIGEN,
-        "currency": "eur",
-        "one_way": "false",
-        "sorting": "price",
-        "limit": 100,
-        "token": TRAVELPAYOUTS_TOKEN,
-    }
-
-    if MAX_ESCALAS == 0:
-        params["direct"] = "true"
-    if FECHA_IDA_EXACTA:
-        params["departure_at"] = FECHA_IDA_EXACTA
-    if FECHA_VUELTA_EXACTA:
-        params["return_at"] = FECHA_VUELTA_EXACTA
-
-    print(f"Buscando vuelos desde {nombre_ciudad(ORIGEN)} ({ORIGEN})...")
-    resp = requests.get(url, params=params, timeout=20)
-
-    if not resp.ok:
-        print(f"Error al consultar Travelpayouts ({resp.status_code}): {resp.text}")
-        return
-
-    vuelos = resp.json().get("data", [])
-    print(f"Vuelos recibidos de la API: {len(vuelos)}")
-
     historial = cargar_historial()
-    nuevos_enviados = 0
+    total_enviados = 0
 
-    for vuelo in vuelos:
-        precio = vuelo.get("price")
-        ida_str = vuelo.get("departure_at")
-        vuelta_str = vuelo.get("return_at")
-        escalas_ida = vuelo.get("transfers", 0)
-        escalas_vuelta = vuelo.get("return_transfers", 0)
+    for origen in ORIGENES:
+        params = {
+            "origin": origen,
+            "currency": "eur",
+            "one_way": "false",
+            "sorting": "price",
+            "limit": 100,
+            "token": TRAVELPAYOUTS_TOKEN,
+        }
 
-        if not precio or not ida_str or not vuelta_str:
+        if MAX_ESCALAS == 0:
+            params["direct"] = "true"
+        if FECHA_IDA_EXACTA:
+            params["departure_at"] = FECHA_IDA_EXACTA
+        if FECHA_VUELTA_EXACTA:
+            params["return_at"] = FECHA_VUELTA_EXACTA
+
+        print(f"Buscando vuelos desde {nombre_ciudad(origen)} ({origen})...")
+        resp = requests.get(url, params=params, timeout=20)
+
+        if not resp.ok:
+            print(f"Error al consultar Travelpayouts para {origen} ({resp.status_code}): {resp.text}")
             continue
 
-        if precio > PRESUPUESTO_MAX:
-            continue
-        if escalas_ida > MAX_ESCALAS or escalas_vuelta > MAX_ESCALAS:
-            continue
+        vuelos = resp.json().get("data", [])
+        print(f"Vuelos recibidos desde {origen}: {len(vuelos)}")
 
-        fecha_ida = ida_str[:10]
-        fecha_vuelta = vuelta_str[:10]
-        dt_ida = datetime.strptime(fecha_ida, "%Y-%m-%d")
-        dt_vuelta = datetime.strptime(fecha_vuelta, "%Y-%m-%d")
-        dias = (dt_vuelta - dt_ida).days
+        enviados_origen = 0
 
-        if FECHA_IDA_EXACTA and FECHA_VUELTA_EXACTA:
-            if fecha_ida != FECHA_IDA_EXACTA or fecha_vuelta != FECHA_VUELTA_EXACTA:
+        for vuelo in vuelos:
+            if enviados_origen >= MAX_ALERTAS_POR_ORIGEN:
+                break
+
+            precio = vuelo.get("price")
+            ida_str = vuelo.get("departure_at")
+            vuelta_str = vuelo.get("return_at")
+            escalas_ida = vuelo.get("transfers", 0)
+            escalas_vuelta = vuelo.get("return_transfers", 0)
+
+            if not precio or not ida_str or not vuelta_str:
                 continue
-        else:
-            if not (DIAS_MIN <= dias <= DIAS_MAX):
+
+            if precio > PRESUPUESTO_MAX:
+                continue
+            if escalas_ida > MAX_ESCALAS or escalas_vuelta > MAX_ESCALAS:
                 continue
 
-        destino = vuelo.get("destination")
-        id_vuelo = f"{ORIGEN}-{destino}-{fecha_ida}-{fecha_vuelta}-{precio}"
-        if id_vuelo in historial:
-            continue
+            fecha_ida = ida_str[:10]
+            fecha_vuelta = vuelta_str[:10]
+            dt_ida = datetime.strptime(fecha_ida, "%Y-%m-%d")
+            dt_vuelta = datetime.strptime(fecha_vuelta, "%Y-%m-%d")
+            dias = (dt_vuelta - dt_ida).days
 
-        # Enlaces en español y euros (Skyscanner + Booking)
-        ida_sky = dt_ida.strftime("%y%m%d")
-        vuelta_sky = dt_vuelta.strftime("%y%m%d")
-        enlace_vuelo = f"https://www.skyscanner.es/transporte/vuelos/{ORIGEN.lower()}/{destino.lower()}/{ida_sky}/{vuelta_sky}/"
+            if FECHA_IDA_EXACTA and FECHA_VUELTA_EXACTA:
+                if fecha_ida != FECHA_IDA_EXACTA or fecha_vuelta != FECHA_VUELTA_EXACTA:
+                    continue
+            else:
+                if not (DIAS_MIN <= dias <= DIAS_MAX):
+                    continue
 
-        ciudad_dest = nombre_ciudad(destino)
-        enlace_hotel = f"https://www.booking.com/searchresults.es.html?ss={quote(ciudad_dest)}&checkin={fecha_ida}&checkout={fecha_vuelta}"
+            destino = vuelo.get("destination")
+            id_vuelo = f"{origen}-{destino}-{fecha_ida}-{fecha_vuelta}-{precio}"
+            if id_vuelo in historial:
+                continue
 
-        aerolinea = vuelo.get("airline", "N/A")
-        texto_escalas = "Directo" if (escalas_ida == 0 and escalas_vuelta == 0) else f"Hasta {max(escalas_ida, escalas_vuelta)} escala(s)"
+            # Enlaces en español y euros (Skyscanner + Booking)
+            ida_sky = dt_ida.strftime("%y%m%d")
+            vuelta_sky = dt_vuelta.strftime("%y%m%d")
+            enlace_vuelo = f"https://www.skyscanner.es/transporte/vuelos/{origen.lower()}/{destino.lower()}/{ida_sky}/{vuelta_sky}/"
 
-        mensaje = (
-            f"✈️ <b>¡Chollo detectado! {nombre_ciudad(ORIGEN)} → {ciudad_dest}</b>\n\n"
-            f"💶 <b>Precio aprox.:</b> {precio} € (ida y vuelta)\n"
-            f"📅 <b>Fechas:</b> {dt_ida.strftime('%d/%m/%Y')} al {dt_vuelta.strftime('%d/%m/%Y')} ({dias} días)\n"
-            f"🛫 <b>Aerolínea:</b> {aerolinea} ({texto_escalas})\n\n"
-            f"🔎 <a href='{enlace_vuelo}'>Ver vuelo en Skyscanner</a>\n"
-            f"🏨 <a href='{enlace_hotel}'>Ver hoteles en {ciudad_dest}</a>"
-        )
+            ciudad_dest = nombre_ciudad(destino)
+            enlace_hotel = f"https://www.booking.com/searchresults.es.html?ss={quote(ciudad_dest)}&checkin={fecha_ida}&checkout={fecha_vuelta}"
 
-        enviar_telegram(mensaje)
-        historial.add(id_vuelo)
-        nuevos_enviados += 1
+            aerolinea = vuelo.get("airline", "N/A")
+            texto_escalas = "Directo" if (escalas_ida == 0 and escalas_vuelta == 0) else f"Hasta {max(escalas_ida, escalas_vuelta)} escala(s)"
+
+            mensaje = (
+                f"✈️ <b>¡Chollo detectado! {nombre_ciudad(origen)} → {ciudad_dest}</b>\n\n"
+                f"💶 <b>Precio aprox.:</b> {precio} € (ida y vuelta)\n"
+                f"📅 <b>Fechas:</b> {dt_ida.strftime('%d/%m/%Y')} al {dt_vuelta.strftime('%d/%m/%Y')} ({dias} días)\n"
+                f"🛫 <b>Aerolínea:</b> {aerolinea} ({texto_escalas})\n\n"
+                f"🔎 <a href='{enlace_vuelo}'>Ver vuelo en Skyscanner</a>\n"
+                f"🏨 <a href='{enlace_hotel}'>Ver hoteles en {ciudad_dest}</a>"
+            )
+
+            enviar_telegram(mensaje)
+            historial.add(id_vuelo)
+            enviados_origen += 1
+            total_enviados += 1
+            time.sleep(1)
 
     guardar_historial(historial)
-    print(f"Listo. Alertas nuevas enviadas a Telegram: {nuevos_enviados}")
+    print(f"Listo. Total de alertas nuevas enviadas a Telegram: {total_enviados}")
 
 
 if __name__ == "__main__":
