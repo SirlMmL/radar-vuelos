@@ -1,0 +1,39 @@
+name: Radar de Vuelos
+
+on:
+  schedule:
+    # Se ejecuta cada 6 horas (00:00, 06:00, 12:00, 18:00 UTC)
+    - cron: '0 */6 * * *'
+  workflow_dispatch: # Permite lanzarlo manualmente cuando quieras
+
+permissions:
+  contents: write
+
+jobs:
+  buscar-vuelos:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Descargar código
+        uses: actions/checkout@v4
+
+      - name: Configurar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Instalar requests
+        run: pip install requests
+
+      - name: Ejecutar radar
+        env:
+          TRAVELPAYOUTS_TOKEN: ${{ secrets.TRAVELPAYOUTS_TOKEN }}
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python radar_vuelos.py
+
+      - name: Guardar historial de vuelos enviados
+        run: |
+          git config --global user.name "Radar Bot"
+          git config --global user.email "bot@radar.local"
+          git add vuelos_enviados.json
+          git diff --quiet && git diff --staged --quiet || (git commit -m "Actualizar historial" && git push)
