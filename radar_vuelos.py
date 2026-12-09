@@ -16,8 +16,8 @@ TELEGRAM_CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
 # 2. TUS REGLAS DE BÚSQUEDA
 # ==========================================
 ORIGENES = ["MAD", "BCN", "VLC", "AGP", "ALC"]  # Madrid, Barcelona, Valencia, Málaga, Alicante
-PRESUPUESTO_MAX = 120   # Precio máximo en euros (ida y vuelta)
-MAX_ESCALAS = 0         # 0 = solo directos, 1 = hasta 1 escala
+PRESUPUESTO_MAX = 120       # Precio máximo en euros (ida y vuelta)
+MAX_ESCALAS = 0             # 0 = solo directos, 1 = hasta 1 escala
 MAX_ALERTAS_POR_ORIGEN = 3  # Máximo de chollos nuevos por aeropuerto en cada ejecución
 
 DIAS_MIN = 3
@@ -43,6 +43,7 @@ CIUDADES = {
     "AMS": "Ámsterdam", "BRU": "Bruselas", "CRL": "Bruselas",
     "DUB": "Dublín", "EDI": "Edimburgo", "MAN": "Mánchester",
     "PRG": "Praga", "VIE": "Viena", "BUD": "Budapest", "KRK": "Cracovia", "WAW": "Varsovia",
+    "BTS": "Bratislava", "SOF": "Sofía", "OTP": "Bucarest", "TIA": "Tirana", "MLA": "Malta",
     "ATH": "Atenas", "IST": "Estambul", "RAK": "Marrakech", "CMN": "Casablanca",
     "ZRH": "Zúrich", "GVA": "Ginebra", "CPH": "Copenhague", "STO": "Estocolmo", "OSL": "Oslo",
 }
@@ -78,6 +79,21 @@ def enviar_telegram(mensaje):
     resp = requests.post(url, data=datos, timeout=15)
     if not resp.ok:
         print(f"Error enviando a Telegram: {resp.text}")
+
+
+def generar_enlaces_booking(ciudad, fecha_ida, fecha_vuelta):
+    base = (
+        f"https://www.booking.com/searchresults.es.html"
+        f"?ss={quote(ciudad)}&checkin={fecha_ida}&checkout={fecha_vuelta}"
+        f"&group_adults=2&no_rooms=1"
+    )
+    # Económica: Más baratos con nota 7+
+    economica = f"{base}&order=price&nflt=review_score%3D70"
+    # Intermedia: 3 y 4 estrellas con nota 8+, mejor calidad-precio
+    intermedia = f"{base}&order=review_score_and_price&nflt=class%3D3%3Bclass%3D4%3Breview_score%3D80"
+    # Deluxe: 5 estrellas con nota 8+, mejores valorados
+    deluxe = f"{base}&order=bayesian_review_score&nflt=class%3D5%3Breview_score%3D80"
+    return economica, intermedia, deluxe
 
 
 def buscar_vuelos():
@@ -150,24 +166,27 @@ def buscar_vuelos():
             if id_vuelo in historial:
                 continue
 
-            # Enlaces en español y euros (Skyscanner + Booking)
+            # Enlaces en español y euros (Skyscanner + 3 opciones Booking)
             ida_sky = dt_ida.strftime("%y%m%d")
             vuelta_sky = dt_vuelta.strftime("%y%m%d")
             enlace_vuelo = f"https://www.skyscanner.es/transporte/vuelos/{origen.lower()}/{destino.lower()}/{ida_sky}/{vuelta_sky}/"
 
             ciudad_dest = nombre_ciudad(destino)
-            enlace_hotel = f"https://www.booking.com/searchresults.es.html?ss={quote(ciudad_dest)}&checkin={fecha_ida}&checkout={fecha_vuelta}"
+            hotel_eco, hotel_med, hotel_lux = generar_enlaces_booking(ciudad_dest, fecha_ida, fecha_vuelta)
 
             aerolinea = vuelo.get("airline", "N/A")
             texto_escalas = "Directo" if (escalas_ida == 0 and escalas_vuelta == 0) else f"Hasta {max(escalas_ida, escalas_vuelta)} escala(s)"
 
             mensaje = (
                 f"✈️ <b>¡Chollo detectado! {nombre_ciudad(origen)} → {ciudad_dest}</b>\n\n"
-                f"💶 <b>Precio aprox.:</b> {precio} € (ida y vuelta)\n"
+                f"💶 <b>Vuelo aprox.:</b> {precio} € (ida y vuelta)\n"
                 f"📅 <b>Fechas:</b> {dt_ida.strftime('%d/%m/%Y')} al {dt_vuelta.strftime('%d/%m/%Y')} ({dias} días)\n"
                 f"🛫 <b>Aerolínea:</b> {aerolinea} ({texto_escalas})\n\n"
-                f"🔎 <a href='{enlace_vuelo}'>Ver vuelo en Skyscanner</a>\n"
-                f"🏨 <a href='{enlace_hotel}'>Ver hoteles en {ciudad_dest}</a>"
+                f"🔎 <a href='{enlace_vuelo}'>Ver vuelo en Skyscanner</a>\n\n"
+                f"🏨 <b>Hoteles en {ciudad_dest} (estas fechas):</b>\n"
+                f"• 💸 <a href='{hotel_eco}'>Opción Económica</a> (más baratos, nota 7+)\n"
+                f"• ⭐ <a href='{hotel_med}'>Opción Intermedia</a> (3-4★, nota 8+)\n"
+                f"• 💎 <a href='{hotel_lux}'>Opción Deluxe</a> (5★, nota 8+)"
             )
 
             enviar_telegram(mensaje)
