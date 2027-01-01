@@ -1,8 +1,10 @@
 import html
 import json
 import os
+import re
 import time
-from datetime import datetime
+import unicodedata
+from datetime import date, datetime
 from urllib.parse import quote
 import requests
 
@@ -13,16 +15,29 @@ TRAVELPAYOUTS_TOKEN = os.environ["TRAVELPAYOUTS_TOKEN"]
 TELEGRAM_TOKEN = os.environ["TELEGRAM_TOKEN"]
 TELEGRAM_CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
 
-# Pega aquí la URL de tu GitHub Pages (ejemplo: "https://tuusuario.github.io/maleta-lista")
+# Pega aquí la URL de tu GitHub Pages o dominio propio cuando esté activo
 WEB_URL = ""
 
 # ==========================================
 # 2. TUS REGLAS DE BÚSQUEDA
 # ==========================================
-ORIGENES = ["MAD", "BCN", "VLC", "AGP", "ALC"]
+ORIGENES = [
+    # Bloque inicial (5)
+    "MAD", "BCN", "VLC", "AGP", "ALC",
+    # Alta prioridad (5)
+    "SVQ", "BIO", "PMI", "SCQ", "ZAZ",
+    # Media prioridad (6)
+    "GRO", "TFS", "LPA", "OVD", "SDR", "RMU",
+    # Insulares / estacionales (4)
+    "IBZ", "MAH", "ACE", "FUE",
+    # Regionales (13)
+    "REU", "GRX", "XRY", "LEI", "LCG", "VGO", "CDT",
+    "TFN", "PNA", "EAS", "VLL", "VIT", "SPC",
+]
+
 PRESUPUESTO_MAX = 120
 MAX_ESCALAS = 0
-MAX_ALERTAS_POR_ORIGEN = 3
+MAX_ALERTAS_POR_ORIGEN = 1  # Máximo de avisos diarios por cada aeropuerto
 
 DIAS_MIN = 3
 DIAS_MAX = 4
@@ -30,18 +45,30 @@ DIAS_MAX = 4
 FECHA_IDA_EXACTA = ""
 FECHA_VUELTA_EXACTA = ""
 
+PAUSA_API_SEG = 0.8        # Pausa entre aeropuertos para no saturar Travelpayouts
+PAUSA_TELEGRAM_SEG = 3.5   # Pausa entre mensajes para evitar bloqueos 429 en Telegram
+
 ARCHIVO_HISTORIAL = "vuelos_enviados.json"
 ARCHIVO_WEB = "chollos_web.json"
+ARCHIVO_ESTADO = "estado_diario.json"
 
 CIUDADES = {
+    # Aeropuertos de España (33)
     "MAD": "Madrid", "BCN": "Barcelona", "VLC": "Valencia", "AGP": "Málaga",
-    "SVQ": "Sevilla", "BIO": "Bilbao", "PMI": "Palma de Mallorca", "ALC": "Alicante",
-    "LPA": "Gran Canaria", "TFS": "Tenerife", "IBZ": "Ibiza", "SCQ": "Santiago",
+    "ALC": "Alicante", "SVQ": "Sevilla", "BIO": "Bilbao", "PMI": "Palma de Mallorca",
+    "SCQ": "Santiago de Compostela", "ZAZ": "Zaragoza", "GRO": "Girona",
+    "TFS": "Tenerife Sur", "TFN": "Tenerife Norte", "LPA": "Gran Canaria",
+    "ACE": "Lanzarote", "FUE": "Fuerteventura", "IBZ": "Ibiza", "MAH": "Menorca",
+    "OVD": "Asturias", "SDR": "Santander", "RMU": "Murcia", "REU": "Reus",
+    "GRX": "Granada", "XRY": "Jerez", "LEI": "Almería", "LCG": "A Coruña",
+    "VGO": "Vigo", "CDT": "Castellón", "PNA": "Pamplona", "EAS": "San Sebastián",
+    "VLL": "Valladolid", "VIT": "Vitoria", "SPC": "La Palma",
+    # Destinos internacionales
     "LON": "Londres", "LHR": "Londres", "STN": "Londres", "LGW": "Londres", "LTN": "Londres",
     "PAR": "París", "CDG": "París", "ORY": "París", "BVA": "París",
     "ROM": "Roma", "FCO": "Roma", "CIA": "Roma",
     "MIL": "Milán", "MXP": "Milán", "BGY": "Milán", "LIN": "Milán",
-    "VCE": "Venecia", "NAP": "Nápoles", "FLR": "Florencia", "BLQ": "Bolonia",
+    "VCE": "Venecia", "NAP": "Nápoles", "FLR": "Florencia", "BLQ": "Bolonia", "TRN": "Turín",
     "LIS": "Lisboa", "OPO": "Oporto", "FAO": "Faro",
     "BER": "Berlín", "MUC": "Múnich", "FRA": "Fráncfort",
     "AMS": "Ámsterdam", "BRU": "Bruselas", "CRL": "Bruselas",
@@ -73,10 +100,23 @@ def nombre_ciudad(codigo):
     return CIUDADES.get(codigo, codigo)
 
 
+def hashtag_origen(codigo_iata):
+    nombre = nombre_ciudad(codigo_iata)
+    sin_tildes = "".join(
+        c for c in unicodedata.normalize("NFKD", nombre)
+        if not unicodedata.combining(c)
+    )
+    limpio = re.sub(r"[^A-Za-z0-9]", "", sin_tildes)
+    return f"#Desde{limpio} #{codigo_iata}"
+
+
 def cargar_json(ruta, por_defecto):
     if os.path.exists(ruta):
-        with open(ruta, "r", encoding="utf-8") as f:
-            return json.load(f)
+        try:
+            with open(ruta, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except (json.JSONDecodeError, OSError):
+            pass
     return por_defecto
 
 
@@ -85,7 +125,15 @@ def guardar_json(ruta, datos):
         json.dump(datos, f, indent=2, ensure_ascii=False)
 
 
-def enviar_telegram(mensaje):
+def cargar_estado_diario():
+    hoy = date.today().isoformat()
+    datos = cargar_json(ARCHIVO_ESTADO, {})
+    if isinstance(datos, dict) and datos.get("fecha") == hoy and isinstance(datos.get("por_origen"), dict):
+        return datos
+    return {"fecha": hoy, "por_origen": {}}
+
+
+def enviar_telegram(mensaje, session=None):
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
     datos = {
         "chat_id": TELEGRAM_CHAT_ID,
@@ -93,9 +141,32 @@ def enviar_telegram(mensaje):
         "parse_mode": "HTML",
         "disable_web_page_preview": True,
     }
-    resp = requests.post(url, data=datos, timeout=15)
-    if not resp.ok:
-        print(f"Error enviando a Telegram: {resp.text}")
+    cliente = session or requests
+
+    for _ in range(2):
+        try:
+            resp = cliente.post(url, json=datos, timeout=20)
+        except requests.RequestException as exc:
+            print(f"Error de red enviando a Telegram: {exc}")
+            return False
+
+        if resp.ok:
+            time.sleep(PAUSA_TELEGRAM_SEG)
+            return True
+
+        if resp.status_code == 429:
+            espera = 5
+            try:
+                espera = resp.json().get("parameters", {}).get("retry_after", 5)
+            except ValueError:
+                pass
+            time.sleep(espera + 1)
+            continue
+
+        print(f"Error enviando a Telegram ({resp.status_code}): {resp.text}")
+        return False
+
+    return False
 
 
 def generar_enlaces_booking(ciudad, fecha_ida, fecha_vuelta):
@@ -140,7 +211,7 @@ def construir_html(chollos):
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Maleta Lista | Chollos de Vuelos Baratos y Escapadas desde España</title>
-    <meta name="description" content="Blog y radar diario de vuelos directos baratos y escapadas de fin de semana desde Madrid, Barcelona, Valencia, Málaga y Alicante.">
+    <meta name="description" content="Blog y radar diario de vuelos directos baratos y escapadas de fin de semana desde 33 aeropuertos de España.">
     <style>
         body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; margin: 0; background: #f4f7fb; color: #1b263b; line-height: 1.6; }}
         header {{ background: #0d254c; color: #fff; padding: 2.5rem 1rem; text-align: center; }}
@@ -163,7 +234,7 @@ def construir_html(chollos):
 <body>
     <header>
         <h1>🧳 Maleta Lista</h1>
-        <p>Guías rápidas de escapada y radar diario de vuelos directos baratos desde Madrid, Barcelona, Valencia, Málaga y Alicante.</p>
+        <p>Guías rápidas de escapada y radar diario de vuelos directos baratos desde 33 aeropuertos de España.</p>
         <a class="tg-btn" href="https://t.me/maleta_lista" target="_blank">📲 Únete gratis al canal de Telegram</a>
     </header>
     <main>
@@ -190,125 +261,158 @@ def buscar_vuelos():
     url = "https://api.travelpayouts.com/aviasales/v3/prices_for_dates"
     historial = set(cargar_json(ARCHIVO_HISTORIAL, []))
     chollos_web = cargar_json(ARCHIVO_WEB, [])
+    estado_diario = cargar_estado_diario()
+    por_origen = estado_diario["por_origen"]
     total_enviados = 0
 
-    for origen in ORIGENES:
-        params = {
-            "origin": origen,
-            "currency": "eur",
-            "one_way": "false",
-            "sorting": "price",
-            "limit": 100,
-            "token": TRAVELPAYOUTS_TOKEN,
-        }
+    session = requests.Session()
 
-        if MAX_ESCALAS == 0:
-            params["direct"] = "true"
-        if FECHA_IDA_EXACTA:
-            params["departure_at"] = FECHA_IDA_EXACTA
-        if FECHA_VUELTA_EXACTA:
-            params["return_at"] = FECHA_VUELTA_EXACTA
-
-        resp = requests.get(url, params=params, timeout=20)
-        if not resp.ok:
-            print(f"Error en {origen}: {resp.status_code}")
-            continue
-
-        vuelos = resp.json().get("data", [])
-        enviados_origen = 0
-
-        for vuelo in vuelos:
-            if enviados_origen >= MAX_ALERTAS_POR_ORIGEN:
-                break
-
-            precio = vuelo.get("price")
-            ida_str = vuelo.get("departure_at")
-            vuelta_str = vuelo.get("return_at")
-            escalas_ida = vuelo.get("transfers", 0)
-            escalas_vuelta = vuelo.get("return_transfers", 0)
-
-            if not precio or not ida_str or not vuelta_str:
-                continue
-            if precio > PRESUPUESTO_MAX or escalas_ida > MAX_ESCALAS or escalas_vuelta > MAX_ESCALAS:
+    try:
+        for origen in ORIGENES:
+            if por_origen.get(origen, 0) >= MAX_ALERTAS_POR_ORIGEN:
                 continue
 
-            fecha_ida = ida_str[:10]
-            fecha_vuelta = vuelta_str[:10]
-            dt_ida = datetime.strptime(fecha_ida, "%Y-%m-%d")
-            dt_vuelta = datetime.strptime(fecha_vuelta, "%Y-%m-%d")
-            dias = (dt_vuelta - dt_ida).days
+            params = {
+                "origin": origen,
+                "currency": "eur",
+                "one_way": "false",
+                "sorting": "price",
+                "limit": 100,
+                "token": TRAVELPAYOUTS_TOKEN,
+            }
 
-            if FECHA_IDA_EXACTA and FECHA_VUELTA_EXACTA:
-                if fecha_ida != FECHA_IDA_EXACTA or fecha_vuelta != FECHA_VUELTA_EXACTA:
+            if MAX_ESCALAS == 0:
+                params["direct"] = "true"
+            if FECHA_IDA_EXACTA:
+                params["departure_at"] = FECHA_IDA_EXACTA
+            if FECHA_VUELTA_EXACTA:
+                params["return_at"] = FECHA_VUELTA_EXACTA
+
+            try:
+                resp = session.get(url, params=params, timeout=20)
+            except requests.RequestException as exc:
+                print(f"Error de red en {origen}: {exc}")
+                time.sleep(PAUSA_API_SEG)
+                continue
+
+            time.sleep(PAUSA_API_SEG)
+
+            if not resp.ok:
+                print(f"Error en {origen}: {resp.status_code}")
+                continue
+
+            try:
+                vuelos = resp.json().get("data", [])
+            except ValueError:
+                print(f"Respuesta no válida en {origen}")
+                continue
+
+            vuelos.sort(key=lambda v: v.get("price") or float("inf"))
+
+            for vuelo in vuelos:
+                if por_origen.get(origen, 0) >= MAX_ALERTAS_POR_ORIGEN:
+                    break
+
+                precio = vuelo.get("price")
+                ida_str = vuelo.get("departure_at")
+                vuelta_str = vuelo.get("return_at")
+                escalas_ida = vuelo.get("transfers", 0)
+                escalas_vuelta = vuelo.get("return_transfers", 0)
+                destino = vuelo.get("destination")
+
+                if not precio or not ida_str or not vuelta_str or not destino:
                     continue
-            elif not (DIAS_MIN <= dias <= DIAS_MAX):
-                continue
+                if destino == origen:
+                    continue
+                if precio > PRESUPUESTO_MAX or escalas_ida > MAX_ESCALAS or escalas_vuelta > MAX_ESCALAS:
+                    continue
 
-            destino = vuelo.get("destination")
-            id_vuelo = f"{origen}-{destino}-{fecha_ida}-{fecha_vuelta}-{precio}"
-            if id_vuelo in historial:
-                continue
+                fecha_ida = ida_str[:10]
+                fecha_vuelta = vuelta_str[:10]
+                try:
+                    dt_ida = datetime.strptime(fecha_ida, "%Y-%m-%d")
+                    dt_vuelta = datetime.strptime(fecha_vuelta, "%Y-%m-%d")
+                except ValueError:
+                    continue
 
-            ida_sky = dt_ida.strftime("%y%m%d")
-            vuelta_sky = dt_vuelta.strftime("%y%m%d")
-            enlace_vuelo = f"https://www.skyscanner.es/transporte/vuelos/{origen.lower()}/{destino.lower()}/{ida_sky}/{vuelta_sky}/"
+                dias = (dt_vuelta - dt_ida).days
+                if FECHA_IDA_EXACTA and FECHA_VUELTA_EXACTA:
+                    if fecha_ida != FECHA_IDA_EXACTA or fecha_vuelta != FECHA_VUELTA_EXACTA:
+                        continue
+                elif not (DIAS_MIN <= dias <= DIAS_MAX):
+                    continue
 
-            ciudad_orig = nombre_ciudad(origen)
-            ciudad_dest = nombre_ciudad(destino)
-            hotel_eco, hotel_med, hotel_lux = generar_enlaces_booking(ciudad_dest, fecha_ida, fecha_vuelta)
-            aerolinea = vuelo.get("airline", "N/A")
-            texto_escalas = "Directo" if (escalas_ida == 0 and escalas_vuelta == 0) else f"Hasta {max(escalas_ida, escalas_vuelta)} escala(s)"
-            slug = f"chollo-{origen.lower()}-{destino.lower()}-{fecha_ida}"
+                id_vuelo = f"{origen}-{destino}-{fecha_ida}-{fecha_vuelta}-{precio}"
+                if id_vuelo in historial:
+                    continue
 
-            chollos_web.insert(0, {
-                "slug": slug,
-                "origen": ciudad_orig,
-                "destino": ciudad_dest,
-                "precio": precio,
-                "fecha_ida_es": dt_ida.strftime("%d/%m/%Y"),
-                "fecha_vuelta_es": dt_vuelta.strftime("%d/%m/%Y"),
-                "dias": dias,
-                "aerolinea": aerolinea,
-                "escalas": texto_escalas,
-                "enlace_vuelo": enlace_vuelo,
-                "hotel_eco": hotel_eco,
-                "hotel_med": hotel_med,
-                "hotel_lux": hotel_lux,
-            })
+                ida_sky = dt_ida.strftime("%y%m%d")
+                vuelta_sky = dt_vuelta.strftime("%y%m%d")
+                enlace_vuelo = f"https://www.skyscanner.es/transporte/vuelos/{origen.lower()}/{destino.lower()}/{ida_sky}/{vuelta_sky}/"
 
-            base_web = WEB_URL.rstrip("/")
-            if base_web:
-                url_ficha = f"{base_web}/#{slug}"
-                bloque_enlaces = (
-                    f"👉 <a href='{url_ficha}'><b>Ver ficha completa, vuelo y 3 opciones de hotel en la web</b></a>"
+                ciudad_orig = nombre_ciudad(origen)
+                ciudad_dest = nombre_ciudad(destino)
+                hotel_eco, hotel_med, hotel_lux = generar_enlaces_booking(ciudad_dest, fecha_ida, fecha_vuelta)
+                aerolinea = vuelo.get("airline", "N/A")
+                texto_escalas = "Directo" if (escalas_ida == 0 and escalas_vuelta == 0) else f"Hasta {max(escalas_ida, escalas_vuelta)} escala(s)"
+                slug = f"chollo-{origen.lower()}-{destino.lower()}-{fecha_ida}"
+                tag_origen = hashtag_origen(origen)
+
+                orig_esc = html.escape(ciudad_orig)
+                dest_esc = html.escape(ciudad_dest)
+                aero_esc = html.escape(str(aerolinea))
+                escalas_esc = html.escape(texto_escalas)
+
+                base_web = WEB_URL.rstrip("/")
+                if base_web:
+                    url_ficha = f"{base_web}/#{slug}"
+                    bloque_enlaces = (
+                        f"👉 <a href='{html.escape(url_ficha)}'><b>Ver ficha completa, vuelo y 3 opciones de hotel en la web</b></a>"
+                    )
+                else:
+                    bloque_enlaces = (
+                        f"🔎 <a href='{html.escape(enlace_vuelo)}'>Ver vuelo en Skyscanner</a>\n\n"
+                        f"🏨 <b>Hoteles en {dest_esc} (estas fechas):</b>\n"
+                        f"• 💸 <a href='{html.escape(hotel_eco)}'>Opción Económica</a> (más baratos, nota 7+)\n"
+                        f"• ⭐ <a href='{html.escape(hotel_med)}'>Opción Intermedia</a> (3-4★, nota 8+)\n"
+                        f"• 💎 <a href='{html.escape(hotel_lux)}'>Opción Deluxe</a> (5★, nota 8+)"
+                    )
+
+                mensaje = (
+                    f"✈️ <b>¡Chollo detectado! {orig_esc} → {dest_esc}</b>\n\n"
+                    f"💶 <b>Vuelo aprox.:</b> {precio} € (ida y vuelta)\n"
+                    f"📅 <b>Fechas:</b> {dt_ida.strftime('%d/%m/%Y')} al {dt_vuelta.strftime('%d/%m/%Y')} ({dias} días)\n"
+                    f"🛫 <b>Aerolínea:</b> {aero_esc} ({escalas_esc})\n\n"
+                    f"{bloque_enlaces}\n\n"
+                    f"{tag_origen}"
                 )
-            else:
-                bloque_enlaces = (
-                    f"🔎 <a href='{enlace_vuelo}'>Ver vuelo en Skyscanner</a>\n\n"
-                    f"🏨 <b>Hoteles en {ciudad_dest} (estas fechas):</b>\n"
-                    f"• 💸 <a href='{hotel_eco}'>Opción Económica</a> (más baratos, nota 7+)\n"
-                    f"• ⭐ <a href='{hotel_med}'>Opción Intermedia</a> (3-4★, nota 8+)\n"
-                    f"• 💎 <a href='{hotel_lux}'>Opción Deluxe</a> (5★, nota 8+)"
-                )
 
-            mensaje = (
-                f"✈️ <b>¡Chollo detectado! {ciudad_orig} → {ciudad_dest}</b>\n\n"
-                f"💶 <b>Vuelo aprox.:</b> {precio} € (ida y vuelta)\n"
-                f"📅 <b>Fechas:</b> {dt_ida.strftime('%d/%m/%Y')} al {dt_vuelta.strftime('%d/%m/%Y')} ({dias} días)\n"
-                f"🛫 <b>Aerolínea:</b> {aerolinea} ({texto_escalas})\n\n"
-                f"{bloque_enlaces}"
-            )
-
-            enviar_telegram(mensaje)
-            historial.add(id_vuelo)
-            enviados_origen += 1
-            total_enviados += 1
-            time.sleep(1)
-
-    guardar_json(ARCHIVO_HISTORIAL, list(historial))
-    guardar_json(ARCHIVO_WEB, chollos_web[:50])
-    construir_html(chollos_web[:50])
-    print(f"Listo. Alertas nuevas: {total_enviados}")
+                if enviar_telegram(mensaje, session):
+                    historial.add(id_vuelo)
+                    chollos_web.insert(0, {
+                        "slug": slug,
+                        "origen": ciudad_orig,
+                        "destino": ciudad_dest,
+                        "precio": precio,
+                        "fecha_ida_es": dt_ida.strftime("%d/%m/%Y"),
+                        "fecha_vuelta_es": dt_vuelta.strftime("%d/%m/%Y"),
+                        "dias": dias,
+                        "aerolinea": aerolinea,
+                        "escalas": texto_escalas,
+                        "enlace_vuelo": enlace_vuelo,
+                        "hotel_eco": hotel_eco,
+                        "hotel_med": hotel_med,
+                        "hotel_lux": hotel_lux,
+                    })
+                    por_origen[origen] = por_origen.get(origen, 0) + 1
+                    total_enviados += 1
+    finally:
+        guardar_json(ARCHIVO_HISTORIAL, list(historial))
+        guardar_json(ARCHIVO_WEB, chollos_web[:50])
+        guardar_json(ARCHIVO_ESTADO, estado_diario)
+        construir_html(chollos_web[:50])
+        session.close()
+        print(f"Listo. Alertas nuevas: {total_enviados}")
 
 
 if __name__ == "__main__":
